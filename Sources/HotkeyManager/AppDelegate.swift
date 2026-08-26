@@ -8,38 +8,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBar: StatusBarController?
     /// 设置窗口按需创建、关闭即释放（含行内缓存的应用图标），不常驻内存
     private var hotkeyListWindow: HotkeyListWindowController?
-    private var config = AppConfig()
+    private var isHotkeyHandlerReady = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Notify.requestAuthorization()
-        configStore.saveDefaultIfNeeded()
-        HotKeyManager.shared.installGlobalHandler()
+        let createdDefault = configStore.saveDefaultIfNeeded()
+        isHotkeyHandlerReady = HotKeyManager.shared.installGlobalHandler()
+        if !isHotkeyHandlerReady {
+            Notify.send(title: "HotkeyManager", body: "全局快捷键监听初始化失败，请退出后重新启动。")
+        }
 
         statusBar = StatusBarController(
             onOpenConfig: { [weak self] in
                 self?.configStore.openInEditor()
             },
             onShowHotkeyList: { [weak self] in
-                guard let self else { return }
-                if self.hotkeyListWindow == nil {
-                    let controller = HotkeyListWindowController(configStore: self.configStore)
-                    controller.onWindowClose = { [weak self] in
-                        self?.hotkeyListWindow = nil
-                    }
-                    self.hotkeyListWindow = controller
-                }
-                self.hotkeyListWindow?.showWindow(nil)
+                self?.showHotkeyList()
             },
             onTogglePause: { paused in
                 if paused {
-                    HotKeyManager.shared.suspend()
+                    HotKeyManager.shared.suspend(for: .user)
                     Notify.send(title: "HotkeyManager", body: "快捷键已暂停")
                 } else {
-                    let failed = HotKeyManager.shared.resume()
+                    let failed = HotKeyManager.shared.resume(for: .user)
                     if !failed.isEmpty {
                         Notify.send(
-                            title: "部分快捷键恢复失败",
-                            body: "可能被系统保留或其他应用独占，请调整配置后重新保存。"
+                            title: "快捷键恢复失败",
+                            body: "当前配置无法完整注册，已恢复上一份可用配置。"
                         )
                     } else {
                         Notify.send(title: "HotkeyManager", body: "快捷键已恢复")
@@ -55,6 +49,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.configurationFileDidChange()
         }
         watcher?.start()
+
+        if createdDefault {
+            showHotkeyList()
+        }
+    }
+
+    private func showHotkeyList() {
+        if hotkeyListWindow == nil {
+            let controller = HotkeyListWindowController(configStore: configStore)
+            controller.onWindowClose = { [weak self] in
+                self?.hotkeyListWindow = nil
+            }
+            hotkeyListWindow = controller
+        }
+        hotkeyListWindow?.showWindow(nil)
     }
 
     /// 同一份配置同时驱动全局快捷键和已打开的设置窗口，避免窗口保留旧副本后覆盖外部修改。
@@ -65,37 +74,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 重新解析配置并全量重注册热键；解析失败保留旧热键并提示
     private func reloadConfig() {
-        guard let newConfig = configStore.load() else {
+        let newConfig: AppConfig
+        do {
+            newConfig = try configStore.loadValidated()
+        } catch {
             Notify.send(
-                title: "配置解析失败",
-                body: ".hotkeymanager.json 格式有误，已保留原有快捷键，请修正后重新保存。"
+                title: "配置无效",
+                body: "\(error.localizedDescription)。已保留上一份可用快捷键。"
             )
             return
         }
-        config = newConfig
+        guard isHotkeyHandlerReady else { return }
 
         let manager = HotKeyManager.shared
-        manager.removeAll()
-        var failed: [String] = []
-        for (index, entry) in config.hotkeys.enumerated() {
+        var registrations: [HotKeyManager.Registration] = []
+        var displaysByID: [UInt32: String] = [:]
+        for (index, entry) in newConfig.hotkeys.enumerated() {
             // 窗口里 + 添加但尚未录制的占位条目：跳过注册，不算失败
             guard !entry.key.isEmpty else { continue }
-            guard let combo = KeyCodeMap.parse(entry.key) else {
-                NSLog("[HotkeyManager] 无法识别的组合键：\(entry.key)")
-                failed.append(entry.key)
-                continue
-            }
-            let ok = manager.register(keyCode: combo.keyCode, modifiers: combo.modifiers, id: UInt32(index + 1)) {
-                AppSwitcher.toggle(entry)
-            }
-            if !ok { failed.append(combo.display) }
+            // loadValidated 已完成同一规则的校验，这里的 guard 只防止未来规则发生偏差。
+            guard let combo = KeyCodeMap.parse(entry.key) else { continue }
+            let id = UInt32(index + 1)
+            displaysByID[id] = combo.display
+            registrations.append(HotKeyManager.Registration(
+                keyCode: combo.keyCode,
+                modifiers: combo.modifiers,
+                id: id,
+                handler: { AppSwitcher.toggle(entry) }
+            ))
         }
 
-        if !failed.isEmpty {
+        let result = manager.replaceAll(with: registrations)
+        guard result.succeeded else {
+            let failed = result.failedIDs.map { displaysByID[$0] ?? "#\($0)" }
             Notify.send(
-                title: "部分快捷键注册失败",
-                body: "以下快捷键键名无效、被系统保留或已被独占：\(failed.joined(separator: "、"))"
+                title: "快捷键配置未生效",
+                body: "\(failed.joined(separator: "、")) 被系统保留或占用，已恢复上一份可用配置。"
             )
+            if !result.rollbackFailedIDs.isEmpty {
+                NSLog("[HotkeyManager] 配置回滚时注册失败：\(result.rollbackFailedIDs)")
+            }
+            return
         }
     }
 }

@@ -13,8 +13,8 @@ struct HotkeyEntry: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        key = try c.decodeIfPresent(String.self, forKey: .key) ?? ""
-        bundleId = try c.decodeIfPresent(String.self, forKey: .bundleId) ?? ""
+        key = try c.decode(String.self, forKey: .key)
+        bundleId = try c.decode(String.self, forKey: .bundleId)
     }
 }
 
@@ -25,14 +25,86 @@ struct AppConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        hotkeys = try c.decodeIfPresent([HotkeyEntry].self, forKey: .hotkeys) ?? []
+        hotkeys = try c.decode([HotkeyEntry].self, forKey: .hotkeys)
     }
+}
+
+enum AppConfigValidationIssue: Equatable, CustomStringConvertible {
+    case emptyBundleId(index: Int)
+    case duplicateBundleId(index: Int, bundleId: String)
+    case invalidHotkey(index: Int, key: String)
+    case duplicateHotkey(index: Int, key: String)
+
+    var description: String {
+        switch self {
+        case .emptyBundleId(let index):
+            return "第 \(index + 1) 项的 bundleId 为空"
+        case .duplicateBundleId(let index, let bundleId):
+            return "第 \(index + 1) 项重复使用应用 \(bundleId)"
+        case .invalidHotkey(let index, let key):
+            return "第 \(index + 1) 项的快捷键无法识别：\(key)"
+        case .duplicateHotkey(let index, let key):
+            return "第 \(index + 1) 项的快捷键与其他条目冲突：\(key)"
+        }
+    }
+}
+
+extension AppConfig {
+    /// 设置窗口限定一个应用对应一条记录；空快捷键仅作为“已添加、待录制”的合法占位。
+    func validationIssues() -> [AppConfigValidationIssue] {
+        var issues: [AppConfigValidationIssue] = []
+        var bundleIds: Set<String> = []
+        var combos: Set<HotkeyIdentity> = []
+
+        for (index, entry) in hotkeys.enumerated() {
+            let bundleId = entry.bundleId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if bundleId.isEmpty {
+                issues.append(.emptyBundleId(index: index))
+            } else if !bundleIds.insert(bundleId).inserted {
+                issues.append(.duplicateBundleId(index: index, bundleId: bundleId))
+            }
+
+            let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            guard let combo = KeyCodeMap.parse(key) else {
+                issues.append(.invalidHotkey(index: index, key: entry.key))
+                continue
+            }
+            let identity = HotkeyIdentity(keyCode: combo.keyCode, modifiers: combo.modifiers)
+            if !combos.insert(identity).inserted {
+                issues.append(.duplicateHotkey(index: index, key: combo.display))
+            }
+        }
+        return issues
+    }
+}
+
+private struct HotkeyIdentity: Hashable {
+    let keyCode: UInt32
+    let modifiers: UInt32
 }
 
 // MARK: - 配置文件存取
 
 /// 配置文件存取：~/.hotkeymanager.json（个人目录下的隐藏文件）
 final class ConfigStore {
+    enum LoadError: LocalizedError {
+        case unreadable(URL, Error)
+        case invalidJSON(Error)
+        case invalidConfiguration([AppConfigValidationIssue])
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadable(let url, let error):
+                return "无法读取 \(url.lastPathComponent)：\(error.localizedDescription)"
+            case .invalidJSON(let error):
+                return "JSON 格式错误：\(error.localizedDescription)"
+            case .invalidConfiguration(let issues):
+                return issues.prefix(3).map(\.description).joined(separator: "；")
+            }
+        }
+    }
+
     let fileURL: URL
 
     init(fileURL: URL? = nil) {
@@ -41,34 +113,60 @@ final class ConfigStore {
     }
 
     /// 首次运行时写入默认模板（内容与仓库根目录 config.json 一致）
-    func saveDefaultIfNeeded() {
-        guard !FileManager.default.fileExists(atPath: fileURL.path) else { return }
+    @discardableResult
+    func saveDefaultIfNeeded() -> Bool {
+        guard !FileManager.default.fileExists(atPath: fileURL.path) else { return false }
         do {
             try Self.defaultTemplate.write(to: fileURL, atomically: true, encoding: .utf8)
             NSLog("[HotkeyManager] 已创建默认配置：\(fileURL.path)")
+            return true
         } catch {
             NSLog("[HotkeyManager] 写入默认配置失败：\(error.localizedDescription)")
+            return false
         }
     }
 
     /// 读取配置；文件缺失或格式错误返回 nil，由调用方决定保留旧配置
     func load() -> AppConfig? {
-        guard let data = try? Data(contentsOf: fileURL) else {
-            NSLog("[HotkeyManager] 配置文件不可读：\(fileURL.path)")
-            return nil
-        }
         do {
-            return try JSONDecoder().decode(AppConfig.self, from: data)
+            return try loadValidated()
         } catch {
-            NSLog("[HotkeyManager] 配置解析失败：\(error.localizedDescription)")
+            NSLog("[HotkeyManager] 配置加载失败：\(error.localizedDescription)")
             return nil
         }
     }
 
+    func loadValidated() throws -> AppConfig {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            throw LoadError.unreadable(fileURL, error)
+        }
+
+        let config: AppConfig
+        do {
+            config = try JSONDecoder().decode(AppConfig.self, from: data)
+        } catch {
+            throw LoadError.invalidJSON(error)
+        }
+
+        let issues = config.validationIssues()
+        guard issues.isEmpty else {
+            throw LoadError.invalidConfiguration(issues)
+        }
+        return config
+    }
+
     /// 保存配置（美化输出）；写入后由 ConfigWatcher 自动触发热重载
     func save(_ config: AppConfig) -> Bool {
+        let issues = config.validationIssues()
+        guard issues.isEmpty else {
+            NSLog("[HotkeyManager] 拒绝保存无效配置：\(issues.map(\.description).joined(separator: "；"))")
+            return false
+        }
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .prettyPrinted
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             let data = try encoder.encode(config)
             try data.write(to: fileURL, options: .atomic)
@@ -84,16 +182,11 @@ final class ConfigStore {
         NSWorkspace.shared.open(fileURL)
     }
 
-    /// 默认配置模板（与仓库根目录 config.json 保持一致）
+    /// 首次启动保持为空，避免在用户确认前占用系统级快捷键。
+    /// 模板与仓库根目录 config.json 保持一致。
     static let defaultTemplate = """
     {
-      "hotkeys": [
-        { "key": "cmd+1", "bundleId": "com.tencent.xinWeChat" },
-        { "key": "cmd+2", "bundleId": "com.google.Chrome" },
-        { "key": "cmd+3", "bundleId": "com.apple.Terminal" },
-        { "key": "cmd+4", "bundleId": "com.microsoft.VSCode" },
-        { "key": "cmd+5", "bundleId": "md.obsidian" }
-      ]
+      "hotkeys": []
     }
     """
 }
@@ -107,6 +200,7 @@ final class ConfigWatcher {
     private var source: DispatchSourceFileSystemObject?
     private var debounceItem: DispatchWorkItem?
     private var retryItem: DispatchWorkItem?
+    private var isWaitingForFile = false
 
     init(fileURL: URL, onChange: @escaping () -> Void) {
         self.fileURL = fileURL
@@ -123,6 +217,7 @@ final class ConfigWatcher {
         debounceItem = nil
         retryItem?.cancel()
         retryItem = nil
+        isWaitingForFile = false
         source?.cancel()
         source = nil
     }
@@ -135,6 +230,7 @@ final class ConfigWatcher {
         let fd = open(fileURL.path, O_EVTONLY)
         guard fd >= 0 else {
             // 文件暂时不存在（原子保存的间隙），稍后重试
+            isWaitingForFile = true
             retryItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
                 guard let self else { return }
@@ -147,6 +243,8 @@ final class ConfigWatcher {
         }
         retryItem?.cancel()
         retryItem = nil
+        let recoveredMissingFile = isWaitingForFile
+        isWaitingForFile = false
         let source = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .delete, .rename, .revoke],
@@ -160,6 +258,9 @@ final class ConfigWatcher {
         }
         source.resume()
         self.source = source
+        if recoveredMissingFile {
+            scheduleChange()
+        }
     }
 
     private func handleEvent() {
@@ -168,7 +269,11 @@ final class ConfigWatcher {
         source = nil
         openAndWatch()
 
-        // 300ms 防抖：连续多次保存只触发一次重载
+        scheduleChange()
+    }
+
+    /// 300ms 防抖：连续多次保存或文件恢复只触发一次重载。
+    private func scheduleChange() {
         debounceItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }

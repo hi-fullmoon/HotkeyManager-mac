@@ -27,8 +27,8 @@ final class HotkeyListWindowController: NSWindowController {
     /// 行内拖拽排序用的私有粘贴板类型
     private static let rowDragType = NSPasteboard.PasteboardType("dev.hotkeymanager.row")
 
-    /// 正在拖拽的条目下标（validateDrop 过滤原地放置用），nil 表示未在拖拽
-    private var dragSourceEntryIndex: Int?
+    /// 正在拖拽的应用标识（validateDrop 过滤原地放置用），不会因热重载排序而失效。
+    private var dragSourceBundleId: String?
 
     private let tableView = NSTableView()
     private let scrollView = NSScrollView()
@@ -513,12 +513,12 @@ extension HotkeyListWindowController: NSTableViewDataSource, NSTableViewDelegate
         34
     }
 
-    /// 拖拽起点：把条目的 config.hotkeys 下标写入粘贴板
+    /// 拖拽起点：把稳定的 bundleId 写入粘贴板，避免外部重排后旧下标指向其他应用。
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> (any NSPasteboardWriting)? {
         guard row < rows.count else { return nil }
-        dragSourceEntryIndex = rows[row].entryIndex
+        dragSourceBundleId = rows[row].bundleId
         let item = NSPasteboardItem()
-        item.setString(String(rows[row].entryIndex), forType: Self.rowDragType)
+        item.setString(rows[row].bundleId, forType: Self.rowDragType)
         return item
     }
 
@@ -544,7 +544,8 @@ extension HotkeyListWindowController: NSTableViewDataSource, NSTableViewDelegate
         if dropOperation == .on {
             tableView.setDropRow(row, dropOperation: .above)
         }
-        if let from = dragSourceEntryIndex {
+        if let sourceBundleId = dragSourceBundleId,
+           let from = config.hotkeys.firstIndex(where: { $0.bundleId == sourceBundleId }) {
             let to = row < rows.count ? rows[row].entryIndex : config.hotkeys.count
             if to == from || to == from + 1 { return [] }
         }
@@ -554,10 +555,9 @@ extension HotkeyListWindowController: NSTableViewDataSource, NSTableViewDelegate
     /// 落点：调整 config.hotkeys 顺序并保存（ConfigWatcher 自动热重载），重新选中移动的条目
     func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo, row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
         guard let pasteboardItem = info.draggingPasteboard.pasteboardItems?.first,
-              let from = pasteboardItem.string(forType: Self.rowDragType).flatMap(Int.init),
-              from < config.hotkeys.count else { return false }
-        dragSourceEntryIndex = nil
-        let sourceBundleId = config.hotkeys[from].bundleId
+              let sourceBundleId = pasteboardItem.string(forType: Self.rowDragType),
+              let from = config.hotkeys.firstIndex(where: { $0.bundleId == sourceBundleId }) else { return false }
+        dragSourceBundleId = nil
         let targetBundleId: String? = row < rows.count
             ? config.hotkeys[rows[row].entryIndex].bundleId
             : nil

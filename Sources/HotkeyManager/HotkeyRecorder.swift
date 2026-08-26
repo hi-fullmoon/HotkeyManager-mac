@@ -12,17 +12,12 @@ final class HotkeyRecorder {
 
     private var eventMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
-    /// 录制开始时热键是否处于激活状态（结束后需要恢复）
-    private var resumeAfterRecording = false
     private(set) var isRecording = false
 
     func start() {
         guard !isRecording else { return }
         isRecording = true
-        resumeAfterRecording = !HotKeyManager.shared.isSuspended
-        if resumeAfterRecording {
-            HotKeyManager.shared.suspend()
-        }
+        HotKeyManager.shared.suspend(for: .recording)
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             self?.handle(event)
             return nil // 消费掉按键，避免传导给菜单等
@@ -71,12 +66,9 @@ final class HotkeyRecorder {
             resignActiveObserver = nil
         }
         isRecording = false
-        if resumeAfterRecording {
-            resumeAfterRecording = false
-            let failed = HotKeyManager.shared.resume()
-            if !failed.isEmpty {
-                Notify.send(title: "部分快捷键恢复失败", body: "快捷键可能被系统保留或其他应用独占，请换一个组合键。")
-            }
+        let failed = HotKeyManager.shared.resume(for: .recording)
+        if !failed.isEmpty {
+            Notify.send(title: "快捷键恢复失败", body: "新配置无法完整注册，已恢复上一份可用配置。")
         }
         // 回调只服务于本次录制；及时释放其捕获的行索引和窗口上下文。
         let completion = onFinish

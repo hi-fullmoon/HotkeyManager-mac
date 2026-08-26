@@ -51,7 +51,7 @@ swift test
 
 ## 配置
 
-配置文件位于 `~/.hotkeymanager.json`，首次启动时自动创建：
+配置文件位于 `~/.hotkeymanager.json`，首次启动时会创建空配置并自动打开设置窗口。也可以手工写入，例如：
 
 ```json
 {
@@ -64,6 +64,8 @@ swift test
 
 - `key`：以 `+` 分隔的组合键，例如 `cmd+1`、`ctrl+alt+a`
 - `bundleId`：目标应用的 Bundle Identifier
+
+每个应用只能保留一条配置，快捷键也不能重复。缺少字段、空 `bundleId`、非法键名或重复项都会被拒绝，运行中的快捷键会继续使用上一份有效配置。
 
 支持 `ctrl`、`alt`、`shift`、`cmd` 修饰键，以及字母、数字、`F1`～`F15`、方向键和常用功能键。普通按键至少需要一个修饰键，功能键可以单独使用。
 

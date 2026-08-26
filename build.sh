@@ -44,8 +44,6 @@ done
 
 mkdir -p "$OUTPUT_DIR"
 APP_PATH="$OUTPUT_DIR/$APP_NAME.app"
-rm -rf "$APP_PATH"
-mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
 
 BINARIES=()
 for arch in "${ARCHITECTURES[@]}"; do
@@ -61,28 +59,40 @@ for arch in "${ARCHITECTURES[@]}"; do
     BINARIES+=("$bin_dir/$APP_NAME")
 done
 
+ASSEMBLY_DIR="$(mktemp -d "$OUTPUT_DIR/.hotkeymanager-assembly.XXXXXX")"
+ASSEMBLED_APP_PATH="$ASSEMBLY_DIR/$APP_NAME.app"
+cleanup() {
+    rm -rf "$ASSEMBLY_DIR"
+}
+trap cleanup EXIT
+mkdir -p "$ASSEMBLED_APP_PATH/Contents/MacOS" "$ASSEMBLED_APP_PATH/Contents/Resources"
+
 if (( ${#BINARIES[@]} == 1 )); then
-    cp "${BINARIES[0]}" "$APP_PATH/Contents/MacOS/$APP_NAME"
+    cp "${BINARIES[0]}" "$ASSEMBLED_APP_PATH/Contents/MacOS/$APP_NAME"
 else
     echo "==> 合并 Universal 2 可执行文件..."
-    lipo -create "${BINARIES[@]}" -output "$APP_PATH/Contents/MacOS/$APP_NAME"
+    lipo -create "${BINARIES[@]}" -output "$ASSEMBLED_APP_PATH/Contents/MacOS/$APP_NAME"
 fi
 
-cp "$INFO_PLIST" "$APP_PATH/Contents/Info.plist"
-cp "$ROOT_DIR/Resources/AppIcon.icns" "$APP_PATH/Contents/Resources/"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP_PATH/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_PATH/Contents/Info.plist"
+cp "$INFO_PLIST" "$ASSEMBLED_APP_PATH/Contents/Info.plist"
+cp "$ROOT_DIR/Resources/AppIcon.icns" "$ASSEMBLED_APP_PATH/Contents/Resources/"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$ASSEMBLED_APP_PATH/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$ASSEMBLED_APP_PATH/Contents/Info.plist"
 
 if [[ "$CODE_SIGN_IDENTITY" == "-" ]]; then
     echo "==> ad-hoc 签名（稳定 TCC 授权记录）..."
-    codesign --force --sign - "$APP_PATH"
+    codesign --force --sign - "$ASSEMBLED_APP_PATH"
 else
     echo "==> 使用身份签名：$CODE_SIGN_IDENTITY"
-    codesign --force --options runtime --timestamp --sign "$CODE_SIGN_IDENTITY" "$APP_PATH"
+    codesign --force --options runtime --timestamp --sign "$CODE_SIGN_IDENTITY" "$ASSEMBLED_APP_PATH"
 fi
 
-plutil -lint "$APP_PATH/Contents/Info.plist" >/dev/null
-codesign --verify --deep --strict "$APP_PATH"
+plutil -lint "$ASSEMBLED_APP_PATH/Contents/Info.plist" >/dev/null
+codesign --verify --deep --strict "$ASSEMBLED_APP_PATH"
+
+# 只有编译、组装和签名全部成功后才替换旧产物，失败时保留上一次可用 App。
+rm -rf "$APP_PATH"
+mv "$ASSEMBLED_APP_PATH" "$APP_PATH"
 
 echo ""
 echo "==> 构建完成：$APP_PATH"

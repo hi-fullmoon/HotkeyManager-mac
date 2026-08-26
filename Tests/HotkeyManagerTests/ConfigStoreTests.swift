@@ -35,9 +35,8 @@ final class ConfigStoreTests: XCTestCase {
     func testDefaultTemplateIsValid() throws {
         let decoded = try JSONDecoder().decode(AppConfig.self, from: Data(ConfigStore.defaultTemplate.utf8))
 
-        XCTAssertFalse(decoded.hotkeys.isEmpty)
-        XCTAssertTrue(decoded.hotkeys.allSatisfy { KeyCodeMap.parse($0.key) != nil })
-        XCTAssertTrue(decoded.hotkeys.allSatisfy { !$0.bundleId.isEmpty })
+        XCTAssertTrue(decoded.hotkeys.isEmpty)
+        XCTAssertTrue(decoded.validationIssues().isEmpty)
     }
 
     func testRepositoryTemplateMatchesBuiltInTemplate() throws {
@@ -53,5 +52,48 @@ final class ConfigStoreTests: XCTestCase {
         )
 
         XCTAssertEqual(repositoryConfig, builtInConfig)
+    }
+
+    func testMissingSchemaFieldsAreRejected() throws {
+        let (store, _) = try makeStore()
+
+        try Data(#"{}"#.utf8).write(to: store.fileURL)
+        XCTAssertNil(store.load())
+
+        try Data(#"{"hotkeys":[{"key":"cmd+1"}]}"#.utf8).write(to: store.fileURL)
+        XCTAssertNil(store.load())
+    }
+
+    func testInvalidAndDuplicateEntriesAreRejected() throws {
+        let (store, _) = try makeStore()
+        let json = #"""
+        {
+          "hotkeys": [
+            { "key": "cmd+1", "bundleId": "com.example.App" },
+            { "key": "command+d1", "bundleId": "com.example.App" },
+            { "key": "not-a-key", "bundleId": "" }
+          ]
+        }
+        """#
+        try Data(json.utf8).write(to: store.fileURL)
+
+        XCTAssertThrowsError(try store.loadValidated()) { error in
+            guard case ConfigStore.LoadError.invalidConfiguration(let issues) = error else {
+                return XCTFail("预期配置校验错误，实际为 \(error)")
+            }
+            XCTAssertTrue(issues.contains(.duplicateBundleId(index: 1, bundleId: "com.example.App")))
+            XCTAssertTrue(issues.contains(.duplicateHotkey(index: 1, key: "⌘1")))
+            XCTAssertTrue(issues.contains(.emptyBundleId(index: 2)))
+            XCTAssertTrue(issues.contains(.invalidHotkey(index: 2, key: "not-a-key")))
+        }
+    }
+
+    func testEmptyHotkeyPlaceholderRemainsValid() {
+        var entry = HotkeyEntry()
+        entry.bundleId = "com.example.App"
+        var config = AppConfig()
+        config.hotkeys = [entry]
+
+        XCTAssertTrue(config.validationIssues().isEmpty)
     }
 }
