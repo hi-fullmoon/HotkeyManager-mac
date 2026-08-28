@@ -13,6 +13,7 @@
 ### Changed
 
 - 首次启动改为空配置并自动打开设置窗口，不再预占 `⌘1`～`⌘5`。
+- 配置文件迁移到 `$XDG_CONFIG_HOME/hotkeymanager/config.json`（默认 `~/.config/hotkeymanager/config.json`），并兼容迁移旧配置。
 - 通知权限改为首次需要发送提示时再请求。
 - 应用构建改为完成编译、签名和校验后再替换旧产物。
 

@@ -44,14 +44,14 @@ swift test
 点击菜单栏闪电图标：
 
 - **设置快捷键**：添加应用、录制快捷键、移除或拖拽排序
-- **打开配置文件**：编辑 `~/.hotkeymanager.json`
+- **打开配置文件**：编辑 `~/.config/hotkeymanager/config.json`
 - **暂停快捷键**：注销或恢复全部快捷键
 - **强制还原最小化窗口**：使用辅助功能权限还原窗口
 - **开启开机自启**：通过 macOS 登录项启动
 
 ## 配置
 
-配置文件位于 `~/.hotkeymanager.json`，首次启动时会创建空配置并自动打开设置窗口。也可以手工写入，例如：
+配置文件默认位于 `~/.config/hotkeymanager/config.json`；如果设置了绝对路径形式的 `XDG_CONFIG_HOME`，则位于 `$XDG_CONFIG_HOME/hotkeymanager/config.json`。首次启动时会自动创建目录和空配置并打开设置窗口。升级时如发现旧的 `~/.hotkeymanager.json`，会复制迁移有效配置并保留旧文件。也可以手工写入，例如：
 
 ```json
 {

@@ -86,7 +86,8 @@ private struct HotkeyIdentity: Hashable {
 
 // MARK: - 配置文件存取
 
-/// 配置文件存取：~/.hotkeymanager.json（个人目录下的隐藏文件）
+/// 配置文件存取：$XDG_CONFIG_HOME/hotkeymanager/config.json
+/// 未设置 XDG_CONFIG_HOME 时回退到 ~/.config/hotkeymanager/config.json。
 final class ConfigStore {
     enum LoadError: LocalizedError {
         case unreadable(URL, Error)
@@ -106,17 +107,48 @@ final class ConfigStore {
     }
 
     let fileURL: URL
+    private let legacyFileURL: URL?
 
-    init(fileURL: URL? = nil) {
-        self.fileURL = fileURL ?? FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".hotkeymanager.json")
+    init(fileURL: URL? = nil, legacyFileURL: URL? = nil) {
+        let homeDirectory = FileManager.default.homeDirectoryForCurrentUser
+        if let fileURL {
+            self.fileURL = fileURL
+            self.legacyFileURL = legacyFileURL
+        } else {
+            self.fileURL = Self.defaultFileURL(
+                environment: ProcessInfo.processInfo.environment,
+                homeDirectory: homeDirectory
+            )
+            self.legacyFileURL = legacyFileURL
+                ?? homeDirectory.appendingPathComponent(".hotkeymanager.json")
+        }
     }
 
-    /// 首次运行时写入默认模板（内容与仓库根目录 config.json 一致）
+    /// XDG_CONFIG_HOME 只接受绝对路径；无效值按 XDG 约定回退到 ~/.config。
+    static func defaultFileURL(environment: [String: String], homeDirectory: URL) -> URL {
+        let configuredPath = environment["XDG_CONFIG_HOME"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let configDirectory: URL
+        if let configuredPath, configuredPath.hasPrefix("/") {
+            configDirectory = URL(fileURLWithPath: configuredPath, isDirectory: true)
+        } else {
+            configDirectory = homeDirectory.appendingPathComponent(".config", isDirectory: true)
+        }
+        return configDirectory
+            .appendingPathComponent("hotkeymanager", isDirectory: true)
+            .appendingPathComponent("config.json")
+    }
+
+    /// 首次运行时优先复制迁移旧配置；没有可用旧配置才写入默认模板。
+    /// 返回 true 表示创建了空配置，调用方可据此首次展示设置窗口。
     @discardableResult
     func saveDefaultIfNeeded() -> Bool {
         guard !FileManager.default.fileExists(atPath: fileURL.path) else { return false }
         do {
+            try createParentDirectoryIfNeeded()
+            if migrateLegacyConfigurationIfPossible() {
+                return false
+            }
             try Self.defaultTemplate.write(to: fileURL, atomically: true, encoding: .utf8)
             NSLog("[HotkeyManager] 已创建默认配置：\(fileURL.path)")
             return true
@@ -168,6 +200,7 @@ final class ConfigStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
+            try createParentDirectoryIfNeeded()
             let data = try encoder.encode(config)
             try data.write(to: fileURL, options: .atomic)
             return true
@@ -180,6 +213,36 @@ final class ConfigStore {
     /// 用默认编辑器打开配置文件
     func openInEditor() {
         NSWorkspace.shared.open(fileURL)
+    }
+
+    private func createParentDirectoryIfNeeded() throws {
+        try FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+    }
+
+    /// 仅迁移能够解码并通过当前校验的旧配置；旧文件保留，方便降级或手工恢复。
+    private func migrateLegacyConfigurationIfPossible() -> Bool {
+        guard let legacyFileURL,
+              FileManager.default.fileExists(atPath: legacyFileURL.path) else {
+            return false
+        }
+        do {
+            let data = try Data(contentsOf: legacyFileURL)
+            let config = try JSONDecoder().decode(AppConfig.self, from: data)
+            let issues = config.validationIssues()
+            guard issues.isEmpty else {
+                NSLog("[HotkeyManager] 旧配置未通过校验，不迁移：\(issues.map(\.description).joined(separator: "；"))")
+                return false
+            }
+            try data.write(to: fileURL, options: .atomic)
+            NSLog("[HotkeyManager] 已迁移配置：\(legacyFileURL.path) → \(fileURL.path)（旧文件已保留）")
+            return true
+        } catch {
+            NSLog("[HotkeyManager] 旧配置迁移失败：\(error.localizedDescription)")
+            return false
+        }
     }
 
     /// 首次启动保持为空，避免在用户确认前占用系统级快捷键。
