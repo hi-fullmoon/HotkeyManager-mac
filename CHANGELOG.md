@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-08-28
+
 ### Added
 
 - 新增 GitHub Actions，自动测试、构建 Universal 2 产物并发布 GitHub Release。
