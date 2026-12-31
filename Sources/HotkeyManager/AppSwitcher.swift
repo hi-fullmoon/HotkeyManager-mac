@@ -24,9 +24,9 @@ enum AppSwitcher {
     }
 
     static func toggle(_ entry: HotkeyEntry) {
-        guard let app = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier == entry.bundleId
-        }) else {
+        guard let app = NSRunningApplication.runningApplications(
+            withBundleIdentifier: entry.bundleId
+        ).first else {
             // 未运行 → 启动（activates: true 自动到前台）
             launch(entry)
             return
