@@ -98,22 +98,24 @@ osascript -e 'id of app "WeChat"'
 GitHub Actions 会在以下情况运行：
 
 - Pull Request 和 `main` 分支提交：运行测试，并保留 14 天的 Universal 2 构建产物。
-- 推送 `vX.Y.Z` 标签：构建后创建 GitHub Release，上传 ZIP 和 SHA-256 文件，并使用对应 changelog 作为发布说明。
-- 推送 `vX.Y.Z-suffix` 标签：例如 `v0.2.0-beta.1`，发布为 pre-release。
+- **方式一：GitHub Actions 页面一键发布**（推荐）：在仓库的 **Actions → Build and Release → Run workflow** 中选择 `main` 分支，将 `mode` 设为 `release`、填写 `version`（如 `1.0.0`、`major`、`minor`、`patch` 或 `1.0.0-rc.1`），即可先完成测试、构建与校验，通过后再自动更新 `Info.plist` 与 `CHANGELOG.md`、推送提交与标签并发布 GitHub Release。
+- **方式二：本地推送标签发布**：
+  - 推送 `vX.Y.Z` 标签：构建后创建 GitHub Release，上传 ZIP 和 SHA-256 文件，并使用对应 changelog 作为发布说明。
+  - 推送 `vX.Y.Z-suffix` 标签：例如 `v1.0.0-rc.1`，发布为 pre-release。
 
-发布前，先在 `[Unreleased]` 记录变更，使用脚本更新版本并归档 changelog，然后推送提交和标签：
+无论采用哪种方式，发布前都应先在 `CHANGELOG.md` 的 `[Unreleased]` 段落记录变更。若采用本地推送标签发布：
 
 ```bash
 # 先把本次变更写入 CHANGELOG.md 的 [Unreleased]
 # 再使用 patch、minor、major 或直接指定版本号
-./scripts/bump-version.sh minor
+./scripts/bump-version.sh 1.0.0
 
 git add Resources/Info.plist CHANGELOG.md
-git commit -m "chore: bump version to 0.2.0"
-git tag v0.2.0
-git push origin main v0.2.0
+git commit -m "chore: bump version to 1.0.0"
+git tag v1.0.0
+git push origin main v1.0.0
 ```
 
 `bump-version.sh` 会将 `[Unreleased]` 归档为带日期的新版本，并默认将 `CFBundleVersion` 加 1。可使用 `--build-number N` 指定构建号、`--keep-build-number` 保持不变，或使用 `--date YYYY-MM-DD` 指定归档日期。执行前可加 `--dry-run` 预览结果。
 
-工作流会校验标签与 `Info.plist` 版本一致，避免误发版本。当前自动产物采用 ad-hoc 签名；如需绕过 Gatekeeper 警告，还需配置 Apple Developer ID 签名与公证。
+工作流会校验标签与 `Info.plist` 版本一致，避免误发版本。当前自动产物采用 ad-hoc 签名，GitHub Release 页面会自动附带首次打开指引与 SHA-256 校验值；首次打开如遇系统安全提示，可在 **系统设置 → 隐私与安全性** 点击“仍要打开”，或在终端执行 `xattr -dr com.apple.quarantine /Applications/HotkeyManager.app`。如需绕过 Gatekeeper 警告，还需配置 Apple Developer ID 签名与公证。

@@ -6,13 +6,13 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CHANGELOG_FILE="${CHANGELOG_FILE:-$ROOT_DIR/CHANGELOG.md}"
 
 if (( $# != 1 )) || [[ "$1" == "-h" || "$1" == "--help" ]]; then
-    echo "用法：./scripts/changelog-section.sh <X.Y.Z>" >&2
+    echo "用法：./scripts/changelog-section.sh <X.Y.Z|Unreleased>" >&2
     exit 1
 fi
 
 version="$1"
-if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "错误：版本必须是 X.Y.Z 格式，当前值为 $version" >&2
+if [[ "$version" != "Unreleased" && ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "错误：版本必须是 X.Y.Z 格式或 Unreleased，当前值为 $version" >&2
     exit 1
 fi
 

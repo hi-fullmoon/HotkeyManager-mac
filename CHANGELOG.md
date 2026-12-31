@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 重新设计设置快捷键窗口界面，改用纯 AppKit 实现并优化内存占用。
+- 升级 GitHub Actions 发布流水线，支持在 Actions 页面一键触发版本升级、打标与发布，并在 Release 说明中自动附带首次打开指引与 SHA-256 校验信息。
+
 ## [0.2.0] - 2026-08-28
 
 ### Added

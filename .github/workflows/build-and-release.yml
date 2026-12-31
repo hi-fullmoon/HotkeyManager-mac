@@ -6,13 +6,37 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "执行模式：ci-only 仅测试打包，release 自动升级版本、打标并发布"
+        type: choice
+        default: ci-only
+        options:
+          - ci-only
+          - release
+      version:
+        description: "目标版本（仅 release 模式生效，支持 1.0.0 / 1.0.0-rc.1 / major / minor / patch）"
+        type: string
+        default: "1.0.0"
+      draft:
+        description: "是否创建为草稿（Draft）Release（仅 release 模式生效）"
+        type: boolean
+        default: false
+      prerelease:
+        description: "是否标记为 Pre-release（auto 表示带后缀自动标记）"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - "true"
+          - "false"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'release' && format('release-{0}', inputs.version) || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !(github.event_name == 'workflow_dispatch' && inputs.mode == 'release') }}
 
 jobs:
   build:
@@ -21,9 +45,13 @@ jobs:
     timeout-minutes: 20
     outputs:
       artifact-name: ${{ steps.metadata.outputs.artifact-name }}
+      bundle-version: ${{ steps.metadata.outputs.bundle-version }}
       release-version: ${{ steps.metadata.outputs.release-version }}
+      tag-name: ${{ steps.metadata.outputs.tag-name }}
       changelog-version: ${{ steps.metadata.outputs.changelog-version }}
       prerelease: ${{ steps.metadata.outputs.prerelease }}
+      draft: ${{ steps.metadata.outputs.draft }}
+      is-dispatch-release: ${{ steps.metadata.outputs.is-dispatch-release }}
 
     steps:
       - name: Check out repository
@@ -32,13 +60,22 @@ jobs:
       - name: Resolve build metadata
         id: metadata
         shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           plist_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          bundle_version="$plist_version"
           release_version="$plist_version"
+          tag_name=""
           changelog_version="$plist_version"
           artifact_version="$plist_version-${GITHUB_SHA:0:7}"
           prerelease=false
+          draft=false
+          is_dispatch_release=false
 
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
@@ -53,10 +90,108 @@ jobs:
             fi
 
             release_version="${GITHUB_REF_NAME#v}"
+            tag_name="$GITHUB_REF_NAME"
             changelog_version="$tag_base_version"
             artifact_version="$release_version"
             if [[ "$release_version" == *-* ]]; then
               prerelease=true
+            fi
+
+            if ! ./scripts/changelog-section.sh "$changelog_version" >/dev/null 2>&1; then
+              if [[ "$prerelease" == "true" ]]; then
+                changelog_version="Unreleased"
+                ./scripts/changelog-section.sh "$changelog_version" >/dev/null
+              else
+                ./scripts/changelog-section.sh "$changelog_version" >/dev/null
+              fi
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$INPUT_MODE" == "release" ]]; then
+            is_dispatch_release=true
+
+            if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+              echo "错误：手动发布只能在 main 分支触发（当前：$GITHUB_REF）" >&2
+              exit 1
+            fi
+
+            requested_version="$(printf '%s' "$INPUT_VERSION" | xargs)"
+            if [[ -z "$requested_version" ]]; then
+              echo "错误：release 模式必须指定 version" >&2
+              exit 1
+            fi
+
+            if [[ ! "$plist_version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              echo "错误：当前 Info.plist 版本不是 X.Y.Z 格式：$plist_version" >&2
+              exit 1
+            fi
+            cur_major="${BASH_REMATCH[1]}"
+            cur_minor="${BASH_REMATCH[2]}"
+            cur_patch="${BASH_REMATCH[3]}"
+
+            version_suffix=""
+            case "$requested_version" in
+              major)
+                bundle_version="$((cur_major + 1)).0.0"
+                ;;
+              minor)
+                bundle_version="$cur_major.$((cur_minor + 1)).0"
+                ;;
+              patch)
+                bundle_version="$cur_major.$cur_minor.$((cur_patch + 1))"
+                ;;
+              *)
+                cleaned_version="${requested_version#v}"
+                if [[ ! "$cleaned_version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+                  echo "错误：目标版本必须是 major、minor、patch、X.Y.Z 或 X.Y.Z-suffix：$requested_version" >&2
+                  exit 1
+                fi
+                bundle_version="${BASH_REMATCH[1]}"
+                version_suffix="${BASH_REMATCH[2]}"
+                ;;
+            esac
+
+            release_version="${bundle_version}${version_suffix}"
+            tag_name="v$release_version"
+            artifact_version="$release_version"
+
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag_name" >/dev/null 2>&1; then
+              echo "错误：远程标签 $tag_name 已存在，请更换版本号或直接处理已有标签" >&2
+              exit 1
+            fi
+
+            if [[ "$INPUT_DRAFT" == "true" ]]; then
+              draft=true
+            fi
+
+            case "$INPUT_PRERELEASE" in
+              true)
+                prerelease=true
+                ;;
+              false)
+                prerelease=false
+                ;;
+              auto)
+                if [[ -n "$version_suffix" ]]; then
+                  prerelease=true
+                fi
+                ;;
+              *)
+                echo "错误：无效的 prerelease 选项：$INPUT_PRERELEASE" >&2
+                exit 1
+                ;;
+            esac
+
+            if [[ "$prerelease" == "true" ]]; then
+              ./scripts/bump-version.sh "$bundle_version" --skip-changelog
+              if ./scripts/changelog-section.sh "$bundle_version" >/dev/null 2>&1; then
+                changelog_version="$bundle_version"
+              else
+                changelog_version="Unreleased"
+                ./scripts/changelog-section.sh "$changelog_version" >/dev/null
+              fi
+            else
+              ./scripts/bump-version.sh "$bundle_version"
+              changelog_version="$bundle_version"
+              ./scripts/changelog-section.sh "$changelog_version" >/dev/null
             fi
           fi
 
@@ -64,15 +199,14 @@ jobs:
           {
             echo "artifact-name=$artifact_name"
             echo "artifact-version=$artifact_version"
-            echo "bundle-version=$plist_version"
+            echo "bundle-version=$bundle_version"
             echo "release-version=$release_version"
+            echo "tag-name=$tag_name"
             echo "changelog-version=$changelog_version"
             echo "prerelease=$prerelease"
+            echo "draft=$draft"
+            echo "is-dispatch-release=$is_dispatch_release"
           } >> "$GITHUB_OUTPUT"
-
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            ./scripts/changelog-section.sh "$changelog_version" >/dev/null
-          fi
 
       - name: Run tests
         run: swift test -Xswiftc -warnings-as-errors
@@ -87,14 +221,23 @@ jobs:
 
       - name: Verify packaged application
         shell: bash
+        env:
+          EXPECTED_BUNDLE_VERSION: ${{ steps.metadata.outputs.bundle-version }}
+          EXPECTED_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           verify_dir="$(mktemp -d "$RUNNER_TEMP/hotkeymanager-verify.XXXXXX")"
           ditto -x -k dist/*.zip "$verify_dir"
-          executable="$verify_dir/HotkeyManager.app/Contents/MacOS/HotkeyManager"
+          app_path="$verify_dir/HotkeyManager.app"
+          executable="$app_path/Contents/MacOS/HotkeyManager"
+          bundled_plist="$app_path/Contents/Info.plist"
           [[ "$(lipo -archs "$executable")" == *arm64* ]]
           [[ "$(lipo -archs "$executable")" == *x86_64* ]]
-          codesign --verify --deep --strict "$verify_dir/HotkeyManager.app"
+          actual_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundled_plist")"
+          actual_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$bundled_plist")"
+          [[ "$actual_version" == "$EXPECTED_BUNDLE_VERSION" ]]
+          [[ "$actual_build" == "$EXPECTED_BUILD_NUMBER" ]]
+          codesign --verify --deep --strict "$app_path"
           (cd dist && shasum -a 256 -c ./*.sha256)
 
       - name: Upload workflow artifact
@@ -107,9 +250,20 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Upload bumped release files
+        if: steps.metadata.outputs.is-dispatch-release == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.metadata.outputs.artifact-name }}-release-files
+          path: |
+            Resources/Info.plist
+            CHANGELOG.md
+          if-no-files-found: error
+          retention-days: 1
+
   release:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'release')
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -119,6 +273,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - name: Download packaged application
         uses: actions/download-artifact@v8
@@ -126,17 +282,82 @@ jobs:
           name: ${{ needs.build.outputs.artifact-name }}
           path: release-assets
 
+      - name: Download bumped release files
+        if: needs.build.outputs.is-dispatch-release == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.artifact-name }}-release-files
+          path: bumped-files
+
+      - name: Commit version bump and push tag
+        if: needs.build.outputs.is-dispatch-release == 'true'
+        shell: bash
+        env:
+          TAG_NAME: ${{ needs.build.outputs.tag-name }}
+          RELEASE_VERSION: ${{ needs.build.outputs.release-version }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          if [[ "$(git rev-parse origin/main)" != "$GITHUB_SHA" ]]; then
+            echo "错误：构建期间 main 分支已有新提交，为避免产物与代码不一致已中止发布，请重新触发流水线" >&2
+            exit 1
+          fi
+
+          if [[ ! -f bumped-files/Resources/Info.plist || ! -f bumped-files/CHANGELOG.md ]]; then
+            echo "错误：缺少已验证的版本变更文件" >&2
+            exit 1
+          fi
+
+          cp bumped-files/Resources/Info.plist Resources/Info.plist
+          cp bumped-files/CHANGELOG.md CHANGELOG.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Resources/Info.plist CHANGELOG.md
+          git commit -m "chore: bump version to $RELEASE_VERSION"
+          git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
+          git push origin "HEAD:refs/heads/main" "refs/tags/$TAG_NAME"
+
       - name: Create or update release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ needs.build.outputs.tag-name }}
           RELEASE_VERSION: ${{ needs.build.outputs.release-version }}
           CHANGELOG_VERSION: ${{ needs.build.outputs.changelog-version }}
           IS_PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          IS_DRAFT: ${{ needs.build.outputs.draft }}
         run: |
           set -euo pipefail
-          ./scripts/changelog-section.sh "$CHANGELOG_VERSION" > release-notes.md
+          zip_name="$(basename release-assets/*.zip)"
+          checksum_content="$(cat release-assets/*.sha256)"
+
+          {
+            ./scripts/changelog-section.sh "$CHANGELOG_VERSION"
+            cat <<EOF
+
+          ---
+
+          ### 安装与首次打开说明
+
+          1. 下载下方 \`$zip_name\` 并解压。
+          2. 将 \`HotkeyManager.app\` 移动到 \`/Applications\` 目录。
+          3. 本版本采用 ad-hoc 签名（未经 Apple Developer ID 公证），首次打开时若 macOS 提示“无法验证开发者”或“已损坏”，请通过以下任一方式放行：
+             - 打开 **系统设置 → 隐私与安全性**，在底部点击 **仍要打开**；
+             - 或在终端执行：
+               \`\`\`bash
+               xattr -dr com.apple.quarantine /Applications/HotkeyManager.app
+               \`\`\`
+
+          ### 校验信息（SHA-256）
+
+          \`\`\`text
+          $checksum_content
+          \`\`\`
+          EOF
+          } > release-notes.md
+
           if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$TAG_NAME" \
               --title "HotkeyManager $RELEASE_VERSION" \
@@ -156,6 +377,9 @@ jobs:
             )
             if [[ "$IS_PRERELEASE" == "true" ]]; then
               release_args+=(--prerelease)
+            fi
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              release_args+=(--draft)
             fi
             gh release create "${release_args[@]}"
           fi
