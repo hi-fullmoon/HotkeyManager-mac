@@ -41,7 +41,7 @@ concurrency:
 jobs:
   build:
     name: Test and package
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 20
     outputs:
       artifact-name: ${{ steps.metadata.outputs.artifact-name }}
